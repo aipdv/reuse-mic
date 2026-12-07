@@ -39,7 +39,9 @@ static void *pin(void *p, size_t n) { if (p && n) mlock(p, n); return p; }
 #define FREE free
 #define NOFOLD(v) __asm__("" : "+w"(v))
 #else  // Windows (llvm-mingw): OpenBLAS, SSE/AVX-512, Win32 semaphore + MMCSS. No profiling build.
+#ifndef PROF
 #define NOPROF
+#endif
 #include <windows.h>
 #include <avrt.h>
 #include <cblas.h>
@@ -69,9 +71,9 @@ static double g_prof[8];
 #define PT0()
 #define PT1(i)
 #else
-static double tb_ms(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return (double)tb.numer / tb.denom / 1e6; }
-#define PT0() uint64_t _pt = mach_absolute_time()
-#define PT1(i) (g_prof[i] += (mach_absolute_time() - _pt) * tb_ms())
+static double tb_ms(void) { static double v; if (!v) v = 1.0 / ticks_per_ms(); return v; }
+#define PT0() uint64_t _pt = ticks()
+#define PT1(i) (g_prof[i] += (ticks() - _pt) * tb_ms())
 #endif
 // 0 ssm scan (incl. softplus/gate pre-pass), 1 clamped scan groups, 2 sgemm, 3 scan groups, 5 mamba conv+silu, 6 layernorm/prelu
 void re_prof(double *out) { memcpy(out, g_prof, sizeof g_prof); memset(g_prof, 0, sizeof g_prof); }
@@ -210,10 +212,87 @@ static void gemm64(int M, int K, const float *A, int lda, const float *B, float 
     }
 }
 #endif
+#ifdef __AVX512VNNI__
+// int8 VNNI path (u8 x s8 -> s32 with _mm512_dpbusd_epi32): 4x the MACs per instruction of fp32 FMA on the one 512-bit unit.
+// Weights: per-output-column scale, packed once per B pointer as [N/64][K/4][64][4] s8. Activations: per-row dynamic scale,
+// stored as u8 = q + 128; the +128 is removed with 128 * column sums of the s8 weights. REUSE_F32=1 keeps the fp32 path (A/B).
+typedef struct { const float *B; int8_t *q; float *sw; int32_t *cs; } QW;
+static QW g_qw[1024]; static int g_q8 = -1;
+static QW *qw_get(const float *B, int K, int N, int ldb) {
+    unsigned h = (unsigned)((uintptr_t)B >> 4) * 2654435761u >> 22;
+    for (;; h = (h + 1) & 1023) {
+        QW *w = &g_qw[h];
+        if (w->B == B) return w;
+        if (w->B) continue;
+        // first use (the warm-up step in re_create): quantize and pack. shortcut: no eviction, table holds 1024 matrices.
+        w->q = MALLOC((size_t)K * N); w->sw = MALLOC(N * 4); w->cs = MALLOC(N * 4);
+        for (int j = 0; j < N; j++) {
+            float mx = 0; for (int k = 0; k < K; k++) mx = fmaxf(mx, fabsf(B[(long)k * ldb + j]));
+            float s = mx > 0 ? mx / 127 : 1, inv = 1 / s; int cs = 0;
+            for (int k = 0; k < K; k++) {
+                int v = (int)lrintf(B[(long)k * ldb + j] * inv); cs += v;
+                w->q[(long)(j / 64) * K * 64 + (long)(k / 4) * 256 + (j % 64) * 4 + k % 4] = (int8_t)v;
+            }
+            w->sw[j] = s; w->cs[j] = 128 * cs;
+        }
+        w->B = B; return w;
+    }
+}
+static inline __attribute__((always_inline)) void q8_tile(const int R, int K, int N, const uint8_t *a, const float *sa, const QW *w, float *C, int ldc, float beta) {
+    for (int nb = 0; nb < N / 64; nb++) {
+        const int8_t *q = w->q + (long)nb * K * 64; __m512i c[6][4];
+        for (int i = 0; i < R; i++) for (int j = 0; j < 4; j++) c[i][j] = _mm512_setzero_si512();
+        for (int k = 0; k < K; k += 4, q += 256) {
+            __m512i b0 = _mm512_load_si512(q), b1 = _mm512_load_si512(q + 64), b2 = _mm512_load_si512(q + 128), b3 = _mm512_load_si512(q + 192);
+            for (int i = 0; i < R; i++) {
+                __m512i x = _mm512_set1_epi32(*(const int32_t *)(a + i * K + k));
+                c[i][0] = _mm512_dpbusd_epi32(c[i][0], x, b0); c[i][1] = _mm512_dpbusd_epi32(c[i][1], x, b1);
+                c[i][2] = _mm512_dpbusd_epi32(c[i][2], x, b2); c[i][3] = _mm512_dpbusd_epi32(c[i][3], x, b3);
+            }
+        }
+        for (int i = 0; i < R; i++) for (int j = 0; j < 4; j++) {
+            int col = nb * 64 + 16 * j; float *cp = C + (long)i * ldc + col;
+            __m512 v = _mm512_cvtepi32_ps(_mm512_sub_epi32(c[i][j], _mm512_loadu_si512(w->cs + col)));
+            v = _mm512_mul_ps(v, _mm512_mul_ps(_mm512_set1_ps(sa[i]), _mm512_loadu_ps(w->sw + col)));
+            _mm512_storeu_ps(cp, beta != 0.f ? _mm512_add_ps(v, _mm512_loadu_ps(cp)) : v);
+        }
+    }
+}
+// C[M][N] (+)= A[M][K] * B[K][N]; N % 64 == 0, K % 4 == 0, K <= 512
+static void gemm_q8(int M, int N, int K, const float *A, int lda, const QW *w, float *C, int ldc, float beta) {
+    uint8_t a[6 * 512] __attribute__((aligned(64))); float sa[6];
+    for (int r = 0; r < M; r += 6) {
+        int R = M - r < 6 ? M - r : 6;
+        for (int i = 0; i < R; i++) {  // quantize row r+i: u8 = round(x / s) + 128, s = max|x| / 127
+            const float *x = A + (long)(r + i) * lda; __m512 mx = _mm512_setzero_ps();
+            for (int k = 0; k < K; k += 16) mx = _mm512_max_ps(mx, _mm512_abs_ps(_mm512_maskz_loadu_ps(K - k >= 16 ? 0xFFFF : (1u << (K - k)) - 1, x + k)));
+            float m = _mm512_reduce_max_ps(mx); sa[i] = m / 127; __m512 inv = _mm512_set1_ps(m > 0 ? 127 / m : 0);
+            for (int k = 0; k < K; k += 16) {
+                __mmask16 km = K - k >= 16 ? 0xFFFF : (1u << (K - k)) - 1;
+                __m512i v = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_maskz_loadu_ps(km, x + k), inv)), _mm512_set1_epi32(128));
+                _mm_mask_storeu_epi8(a + i * K + k, km, _mm512_cvtepi32_epi8(v));
+            }
+        }
+        float *c = C + (long)r * ldc;
+        switch (R) {
+        case 6: q8_tile(6, K, N, a, sa, w, c, ldc, beta); break;
+        case 5: q8_tile(5, K, N, a, sa, w, c, ldc, beta); break;
+        case 4: q8_tile(4, K, N, a, sa, w, c, ldc, beta); break;
+        case 3: q8_tile(3, K, N, a, sa, w, c, ldc, beta); break;
+        case 2: q8_tile(2, K, N, a, sa, w, c, ldc, beta); break;
+        default: q8_tile(1, K, N, a, sa, w, c, ldc, beta); break;
+        }
+    }
+}
+#endif
 static inline void gemm(int M, int N, int K, const float *A, int lda, const float *B, int ldb, float *C, int ldc, float beta) {
     PT0();
+#ifdef __AVX512VNNI__
+    if (g_q8 < 0) { const char *f = getenv("REUSE_F32"); g_q8 = !(f && *f == '1'); }
+    if (g_q8 && N % 64 == 0 && K % 4 == 0 && K <= 512) { gemm_q8(M, N, K, A, lda, qw_get(B, K, N, ldb), C, ldc, beta); PT1(3); return; }
+#endif
 #ifdef __AVX512F__
-    if (N == 64 && ldb == 64) { gemm64(M, K, A, lda, B, C, ldc, beta); PT1(2); return; }
+    if (N == 64 && ldb == 64) { gemm64(M, K, A, lda, B, C, ldc, beta); PT1(3); return; }
 #endif
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K, 1.f, A, lda, B, ldb, beta, C, ldc);
     PT1(2);
@@ -531,15 +610,15 @@ static void pfor_impl(Engine *e, int n, void (^fn)(int)) {
     while (atomic_load(&P->done) < n) {}
     atomic_store(&P->ticket, (uint64_t)region << 32 | 0xFFFFFFFFu);  // close before fn/ntask change
 }
-#ifndef NOPROF
+#if !defined(NOPROF) && defined(__APPLE__)
 // per-region profile (profiling build): wall time of each region of a hop and the summed time of its tasks
 static double g_rwall[64], g_rwork[64]; static int g_ridx, g_rmax;
 void re_prof_regions(double *wall, double *work, int *n) { memcpy(wall, g_rwall, sizeof g_rwall); memcpy(work, g_rwork, sizeof g_rwork); *n = g_rmax; memset(g_rwall, 0, sizeof g_rwall); memset(g_rwork, 0, sizeof g_rwork); }
 static void pfor(Engine *e, int n, void (^fn)(int)) {
     int ri = g_ridx++ & 63; if (g_ridx > g_rmax) g_rmax = g_ridx;
-    __block _Atomic uint64_t work = 0; uint64_t t0 = mach_absolute_time();
-    pfor_impl(e, n, ^(int i) { uint64_t a = mach_absolute_time(); fn(i); atomic_fetch_add(&work, mach_absolute_time() - a); });
-    g_rwall[ri] += (mach_absolute_time() - t0) * tb_ms(); g_rwork[ri] += atomic_load(&work) * tb_ms();
+    __block _Atomic uint64_t work = 0; uint64_t t0 = ticks();
+    pfor_impl(e, n, ^(int i) { uint64_t a = ticks(); fn(i); atomic_fetch_add(&work, ticks() - a); });
+    g_rwall[ri] += (ticks() - t0) * tb_ms(); g_rwork[ri] += atomic_load(&work) * tb_ms();
 }
 #else
 #define pfor pfor_impl
@@ -653,6 +732,8 @@ static void block_run(Engine *e, Block *b, float *x /* [Fm][64] in/out */) {
 }
 
 // ---------- public API ----------
+void re_reset(void *ep);
+void re_step(void *ep, const float *mag, const float *pha, float *mag_out, float *pha_out);
 void *re_create(const char *weights, int nb, int layers) {
     if (!g_t && load_weights(weights)) return NULL;
 #ifdef __AVX512F__
@@ -696,6 +777,9 @@ void *re_create(const char *weights, int nb, int layers) {
     }
     long big = (long)(Fin + 2) * 128;
     e->xm = CALLOC(big, 4); e->y3 = CALLOC(big, 4); e->cat = CALLOC(big, 4); e->fp = CALLOC(big, 4); e->threads = 1; e->nc = 1;
+    {  // warm-up step: the int8 path packs its weights on first use, here instead of on the audio thread
+        float *z = CALLOC(2 * nb, 4); re_step(e, z, z, z + nb, z + nb); re_reset(e); FREE(z);
+    }
     return e;
 }
 
@@ -710,7 +794,7 @@ void re_reset(void *ep) {
 
 // mag (log1p |X|) and pha (angle) [nb] -> model mag (pre-expm1) and pha [nb]
 void re_step(void *ep, const float *mag, const float *pha, float *mag_out, float *pha_out) {
-#ifndef NOPROF
+#if !defined(NOPROF) && defined(__APPLE__)
     g_ridx = 0;
 #endif
     Engine *e = ep; int nb = e->nb, Fin = e->Fin, Fm = e->Fm; long t = e->t;
