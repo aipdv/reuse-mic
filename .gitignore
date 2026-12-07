@@ -28,3 +28,8 @@ native/app/ReuseMic.app/
 *.bin
 *.ckpt
 vendor/
+
+# Windows build
+native/*.exe
+native/*.dll
+native/third_party/

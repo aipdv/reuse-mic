@@ -4,21 +4,33 @@
 //   reuse file IN OUT [--rate 16000] [--layers 4]
 //   reuse bench [--rate 16000] [--layers 4]
 // Weights: $REUSE_WEIGHTS, else reuse_rt.bin next to the binary.
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef __APPLE__
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <libgen.h>
-#include <pthread.h>
-#include <signal.h>
-#include <stdatomic.h>
-#include <stdio.h>
 #include <sys/resource.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <os/workgroup.h>
+#else  // Windows: file decode/encode with miniaudio; live/devices not ported yet
+#include <windows.h>
+#define MA_NO_DEVICE_IO
+#define MA_NO_ENGINE
+#define MA_NO_GENERATION
+#define MA_NO_RESOURCE_MANAGER
+#define MA_NO_NODE_GRAPH
+#define MINIAUDIO_IMPLEMENTATION
+#include "miniaudio.h"
+void *_NSConcreteStackBlock[32], *_NSConcreteGlobalBlock[32];  // clang blocks in reuse_engine.c capture by value only: no runtime needed
+#endif
 
 void *re_live_create(const char *weights, int sr, int layers);
 int re_live_hop(void *lp);
@@ -27,7 +39,9 @@ void re_live_set_enhanced(void *lp, int on);
 void re_live_set_threads(void *lp, int n);
 int re_rt_self(double period_ms, double comp_ms);
 void re_set_realtime(double period_ms, double comp_ms);
+#ifdef __APPLE__
 void re_set_workgroup(void *wg);
+#endif
 
 // ---------- args ----------
 static const char *arg_s(int argc, char **argv, const char *k, const char *def) {
@@ -37,13 +51,21 @@ static const char *arg_s(int argc, char **argv, const char *k, const char *def) 
 static int arg_i(int argc, char **argv, const char *k, int def) { const char *s = arg_s(argc, argv, k, NULL); return s ? atoi(s) : def; }
 static const char *weights_path(void) {
     const char *env = getenv("REUSE_WEIGHTS"); if (env) return env;
+#ifndef __APPLE__
+    static char wbuf[MAX_PATH + 32]; DWORD n = GetModuleFileNameA(NULL, wbuf, MAX_PATH); char *sl = strrchr(wbuf, '\\');
+    if (n && sl) { strcpy(sl + 1, "reuse_rt.bin"); return wbuf; }
+    return "reuse_rt.bin";
+#else
     static char buf[PATH_MAX], out[PATH_MAX + 32]; uint32_t n = sizeof buf;
     if (_NSGetExecutablePath(buf, &n) == 0) { char *real = realpath(buf, NULL); snprintf(out, sizeof out, "%s/reuse_rt.bin", dirname(real ? real : buf)); free(real); return out; }
     return "reuse_rt.bin";
+#endif
 }
 // default worker count by model rate (M3 Air, 4 layers): the hop must stay well under the 15 ms real-time budget,
 // or macOS demotes the thread. 16 kHz: 1 (9 ms), 24/32 kHz: 2 (7/9 ms), 48 kHz: 4 (8.7 ms; 2 threads hit 13 ms and glitch).
 static int auto_threads(int rate) { return rate > 32000 ? 4 : rate > 16000 ? 2 : 1; }
+static int cmp_d(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
+#ifdef __APPLE__
 static double now_ms(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return mach_absolute_time() * (double)tb.numer / tb.denom / 1e6; }
 #define CK(x) do { OSStatus _s = (x); if (_s) { fprintf(stderr, "CoreAudio error %d at %s:%d (%s)\n", (int)_s, __FILE__, __LINE__, #x); exit(1); } } while (0)
 
@@ -208,7 +230,6 @@ static AudioStreamBasicDescription fmt(double rate, int ch) {
     return f;
 }
 static void on_sigint(int s) { atomic_store(&g.stop, 1); }
-static int cmp_d(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
 
 static int cmd_live(int argc, char **argv) {
     const char *in_name = arg_s(argc, argv, "--input", NULL), *out_name = arg_s(argc, argv, "--output", "BlackHole 2ch");
@@ -288,6 +309,12 @@ static int cmd_live(int argc, char **argv) {
     return 0;
 }
 
+#else
+static double now_ms(void) { static LARGE_INTEGER f; LARGE_INTEGER t; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return t.QuadPart * 1e3 / f.QuadPart; }
+static int cmd_devices(void) { fprintf(stderr, "devices: not implemented on Windows yet\n"); return 1; }
+static int cmd_live(int argc, char **argv) { fprintf(stderr, "live: not implemented on Windows yet\n"); return 1; }
+#endif
+
 // ---------- file ----------
 static int cmd_file(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: reuse file IN OUT [--rate 16000] [--layers 4]\n"); return 1; }
@@ -295,6 +322,7 @@ static int cmd_file(int argc, char **argv) {
     void *L = re_live_create(weights_path(), rate, layers); if (!L) { fprintf(stderr, "cannot load model\n"); return 1; }
     re_live_set_threads(L, arg_i(argc, argv, "--threads", auto_threads(arg_i(argc, argv, "--rate", 16000))));
     int H = re_live_hop(L);
+#ifdef __APPLE__
     CFURLRef iu = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)argv[2], strlen(argv[2]), false);
     CFURLRef ou = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)argv[3], strlen(argv[3]), false);
     ExtAudioFileRef in, out; CK(ExtAudioFileOpenURL(iu, &in));
@@ -318,6 +346,25 @@ static int cmd_file(int argc, char **argv) {
     }
     double dt = now_ms() - t0;
     ExtAudioFileDispose(in); ExtAudioFileDispose(out);
+#else
+    ma_decoder in; ma_encoder out; ma_decoder_config dc = ma_decoder_config_init(ma_format_f32, 1, rate);  // decode + downmix + resample
+    if (ma_decoder_init_file(argv[2], &dc, &in) != MA_SUCCESS) { fprintf(stderr, "cannot read %s\n", argv[2]); return 1; }
+    ma_encoder_config ec = ma_encoder_config_init(ma_encoding_format_wav, ma_format_f32, 1, rate);  // written at the model rate
+    if (ma_encoder_init_file(argv[3], &ec, &out) != MA_SUCCESS) { fprintf(stderr, "cannot write %s\n", argv[3]); return 1; }
+    float *x = calloc(H, 4), *y = calloc(H, 4); long hops = 0; int first = 1, eof = 0, pad_hops = 1;
+    double t0 = now_ms();
+    while (pad_hops > 0) {
+        ma_uint64 got = 0;
+        if (!eof) { while (got < (ma_uint64)H) { ma_uint64 n = 0; ma_decoder_read_pcm_frames(&in, x + got, H - got, &n); if (!n) { eof = 1; break; } got += n; } }
+        if (got < (ma_uint64)H) memset(x + got, 0, (H - got) * 4);
+        if (eof && got == 0) pad_hops--;  // one extra hop flushes the one-hop delay
+        re_live_process(L, x, y); hops++;
+        if (first) { first = 0; continue; }  // drop the first hop: output lags input by one hop
+        ma_uint64 w; ma_encoder_write_pcm_frames(&out, y, H, &w);
+    }
+    double dt = now_ms() - t0;
+    ma_decoder_uninit(&in); ma_encoder_uninit(&out);
+#endif
     printf("%s -> %s: %.1f s audio in %.2f s (%.0fx realtime), %d Hz model, %d layers\n", argv[2], argv[3], hops * (double)H / rate, dt / 1000, hops * (double)H / rate / (dt / 1000), rate, layers);
     return 0;
 }
@@ -329,17 +376,39 @@ static int cmd_bench(int argc, char **argv) {
     re_live_set_threads(L, arg_i(argc, argv, "--threads", auto_threads(arg_i(argc, argv, "--rate", 16000))));
     int H = re_live_hop(L); float *x = calloc(H, 4), *y = calloc(H, 4); double t[500];
     // hops are paced every hop_ms like live audio: a real-time thread that runs back to back blows its budget and gets demoted
-    mach_timebase_info_data_t tb; mach_timebase_info(&tb); uint64_t hop_ticks = (uint64_t)(1e6 * 1000.0 * H / rate * tb.denom / tb.numer), next = mach_absolute_time();
-    struct rusage ru0, ru1; double w0 = 0;
+    double hop_ms = 1000.0 * H / rate, next = now_ms(), w0 = 0, cpu0 = 0;
+#ifdef __APPLE__
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb); uint64_t hop_ticks = (uint64_t)(1e6 * 1000.0 * H / rate * tb.denom / tb.numer), next_t = mach_absolute_time();
+    struct rusage ru0, ru1;
+#else
+    timeBeginPeriod(1);
+#endif
     for (int i = 0; i < 520; i++) {
-        if (i == 20) { getrusage(RUSAGE_SELF, &ru0); w0 = now_ms(); }
+        if (i == 20) {
+#ifdef __APPLE__
+            getrusage(RUSAGE_SELF, &ru0);
+#else
+            FILETIME c, e, k, u; GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u); cpu0 = (((ULARGE_INTEGER){.LowPart = k.dwLowDateTime, .HighPart = k.dwHighDateTime}).QuadPart + ((ULARGE_INTEGER){.LowPart = u.dwLowDateTime, .HighPart = u.dwHighDateTime}).QuadPart) / 1e4;
+#endif
+            w0 = now_ms();
+        }
         for (int n = 0; n < H; n++) x[n] = 0.05f * sinf(0.01f * (i * H + n)) + 0.01f * ((rand() & 1023) / 512.f - 1);
-        next += hop_ticks; double t0 = now_ms(); re_live_process(L, x, y); if (i >= 20) t[i - 20] = now_ms() - t0;
-        if (mach_absolute_time() < next) mach_wait_until(next); else next = mach_absolute_time();
+        next += hop_ms; double t0 = now_ms(); re_live_process(L, x, y); if (i >= 20) t[i - 20] = now_ms() - t0;
+#ifdef __APPLE__
+        next_t += hop_ticks;
+        if (mach_absolute_time() < next_t) mach_wait_until(next_t); else next_t = mach_absolute_time();
+#else
+        if (now_ms() < next) { while (next - now_ms() > 2) Sleep(1); while (now_ms() < next) {} } else next = now_ms();
+#endif
     }
     qsort(t, 500, sizeof(double), cmp_d);
+#ifdef __APPLE__
     getrusage(RUSAGE_SELF, &ru1);
     double cpu = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec + ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) * 1e3 + (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec + ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) / 1e3;
+#else
+    FILETIME c, e, k, u; GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+    double cpu = (((ULARGE_INTEGER){.LowPart = k.dwLowDateTime, .HighPart = k.dwHighDateTime}).QuadPart + ((ULARGE_INTEGER){.LowPart = u.dwLowDateTime, .HighPart = u.dwHighDateTime}).QuadPart) / 1e4 - cpu0;
+#endif
     printf("%d Hz, %d layers: hop %.0f ms, compute median %.2f ms, p95 %.2f ms, max %.2f ms, busy %.0f%% of each hop, CPU %.2f cores\n", rate, layers, 1000.0 * H / rate, t[250], t[475], t[499], 100.0 * t[250] / (1000.0 * H / rate), cpu / (now_ms() - w0));
     return 0;
 }

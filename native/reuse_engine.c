@@ -14,21 +14,55 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
 #include <arm_neon.h>
 #include <mach/mach_time.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
-#include <pthread.h>
 #include <sys/mman.h>
 #include <os/workgroup.h>
-#include <stdatomic.h>
+typedef dispatch_semaphore_t Sem;
+#define SEM_NEW() dispatch_semaphore_create(0)
+#define SEM_WAIT(s) dispatch_semaphore_wait(s, DISPATCH_TIME_FOREVER)
+#define SEM_POST(s) dispatch_semaphore_signal(s)
+static inline uint64_t ticks(void) { return mach_absolute_time(); }
+static double ticks_per_ms(void) { mach_timebase_info_data_t tb; mach_timebase_info(&tb); return 1e6 * tb.denom / tb.numer; }
 // All engine memory is pinned (mlock): on a busy 8 GB Mac, compressed or swapped pages
 // would stall a hop for tens of ms regardless of thread priority.
 static void *pin(void *p, size_t n) { if (p && n) mlock(p, n); return p; }
 #define MALLOC(n) pin(malloc(n), (size_t)(n))
 #define CALLOC(n, sz) pin(calloc((n), (sz)), (size_t)(n) * (size_t)(sz))
+#define FREE free
+#define NOFOLD(v) __asm__("" : "+w"(v))
+#else  // Windows (llvm-mingw): OpenBLAS, SSE/AVX-512, Win32 semaphore + MMCSS. No profiling build.
+#define NOPROF
+#include <windows.h>
+#include <avrt.h>
+#include <cblas.h>
+#include "neon_x86.h"
+typedef void *vDSP_DFT_Setup;
+typedef HANDLE Sem;
+#define SEM_NEW() CreateSemaphoreA(NULL, 0, 0x7fffffff, NULL)
+#define SEM_WAIT(s) WaitForSingleObject(s, INFINITE)
+#define SEM_POST(s) ReleaseSemaphore(s, 1, NULL)
+static inline uint64_t ticks(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (uint64_t)t.QuadPart; }
+static double ticks_per_ms(void) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart / 1e3; }
+// 64-byte aligned (zmm loads) and VirtualLock-ed so the hop never waits on a page fault.
+static void *pin(void *p, size_t n) {
+    static int ws; if (!ws) { ws = 1; SetProcessWorkingSetSize(GetCurrentProcess(), (size_t)1 << 30, (size_t)2 << 30); }
+    if (p && n) VirtualLock(p, n);
+    return p;
+}
+static void *amalloc(size_t n) { return _aligned_malloc(n ? n : 1, 64); }
+static void *acalloc(size_t n) { void *p = amalloc(n); if (p) memset(p, 0, n); return p; }
+#define MALLOC(n) pin(amalloc((size_t)(n)), (size_t)(n))
+#define CALLOC(n, sz) pin(acalloc((size_t)(n) * (size_t)(sz)), (size_t)(n) * (size_t)(sz))
+#define FREE _aligned_free
+#endif
 
 static double g_prof[8];
 #ifdef NOPROF
@@ -78,8 +112,8 @@ static float *W(const char *fmt, ...) {
 // (rel err 8e-6, proportional to |r|, so slow decays near 1 stay exact), exponent added as an integer.
 // Caller guarantees -125 <= t <= 125 (n must fit the exponent field). The asm barriers stop -ffast-math from folding (t + S) - S to t.
 static inline float32x4_t v_exp2_fast(float32x4_t t) {
-    float32x4_t z = vaddq_f32(t, vdupq_n_f32(0x1.8p23f)); __asm__("" : "+w"(z));
-    float32x4_t n = vsubq_f32(z, vdupq_n_f32(0x1.8p23f)); __asm__("" : "+w"(n));
+    float32x4_t z = vaddq_f32(t, vdupq_n_f32(0x1.8p23f)); NOFOLD(z);
+    float32x4_t n = vsubq_f32(z, vdupq_n_f32(0x1.8p23f)); NOFOLD(n);
     float32x4_t r = vsubq_f32(t, n);
     float32x4_t q = vfmaq_f32(vdupq_n_f32(0x1.3d273cp-7f), vdupq_n_f32(0x1.564378p-10f), r);
     q = vfmaq_f32(vdupq_n_f32(0x1.c6ca50p-5f), q, r);
@@ -91,7 +125,11 @@ static inline float32x4_t v_exp2_fast(float32x4_t t) {
 static inline float32x4_t v_exp2_clamp(float32x4_t t) { return v_exp2_fast(vmaxq_f32(t, vdupq_n_f32(-125.f))); }
 // 1/x by estimate + 2 Newton steps (~1 ulp): fdiv has low throughput on one pipe.
 static inline float32x4_t v_recip(float32x4_t x) {
+#ifdef __APPLE__
     float32x4_t r = vrecpeq_f32(x); r = vmulq_f32(r, vrecpsq_f32(x, r)); return vmulq_f32(r, vrecpsq_f32(x, r));
+#else
+    return _mm_div_ps(vdupq_n_f32(1.f), x);
+#endif
 }
 static inline float32x4_t v_silu(float32x4_t x) {  // x * sigmoid(x); e^-x via exp2, clamped to [-125, 125]
     float32x4_t t = vminq_f32(vmaxq_f32(vmulq_n_f32(x, -(float)M_LOG2E), vdupq_n_f32(-125.f)), vdupq_n_f32(125.f));
@@ -109,9 +147,74 @@ static inline float32x4_t v_softplus(float32x4_t x) {
     return vbslq_f32(vcgtq_f32(x, vdupq_n_f32(20.f)), x, sp);  // torch threshold 20
 }
 
+#ifdef __AVX512F__
+// 2^t by lut16-p3-perm-scalef (XNNPACK exp, as exp2): t + 1.5*2^19 rounds t to 1/16, the low mantissa bits index a
+// 16-entry table of 2^(j/16), degree-3 poly for the rest, scalef adds the integer part. The _round_ add/sub are
+// opaque to -ffast-math (it would fold (t + M) - M to t). scalef underflows to 0 (FTZ), so no clamp is needed.
+static float g_lut16[16];
+static inline __m512 exp2_l16(__m512 t) {
+    const __m512 M = _mm512_set1_ps(0x1.8p19f);
+    __m512 z = _mm512_add_round_ps(t, M, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 n = _mm512_sub_round_ps(z, M, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), r = _mm512_sub_ps(t, n);
+    __m512 l = _mm512_permutexvar_ps(_mm512_castps_si512(z), _mm512_loadu_ps(g_lut16));
+    __m512 q = _mm512_fmadd_ps(_mm512_set1_ps((float)(M_LN2 * M_LN2 * M_LN2 / 6)), r, _mm512_set1_ps((float)(M_LN2 * M_LN2 / 2)));
+    q = _mm512_mul_ps(_mm512_fmadd_ps(q, r, _mm512_set1_ps((float)M_LN2)), r);  // 2^r - 1, |r| <= 1/32
+    return _mm512_scalef_ps(_mm512_fmadd_ps(l, q, l), n);
+}
+static inline __m512 z_recip(__m512 x) {  // rcp14 + 1 Newton step: ~1 ulp, no vdivps
+    __m512 r = _mm512_rcp14_ps(x); return _mm512_fmadd_ps(r, _mm512_fnmadd_ps(x, r, _mm512_set1_ps(1.f)), r);
+}
+static inline __m512 z_silu(__m512 x) {  // same math as v_silu, 16 wide
+    __m512 t = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(x, _mm512_set1_ps(-(float)M_LOG2E)), _mm512_set1_ps(-125.f)), _mm512_set1_ps(125.f));
+    return _mm512_mul_ps(x, z_recip(_mm512_add_ps(_mm512_set1_ps(1.f), exp2_l16(t))));
+}
+static inline __m512 z_softplus(__m512 x) {  // same math as v_softplus, 16 wide
+    __m512 ax = _mm512_abs_ps(x), t = exp2_l16(_mm512_mul_ps(ax, _mm512_set1_ps(-(float)M_LOG2E)));
+    __m512 q = _mm512_mul_ps(t, z_recip(_mm512_add_ps(_mm512_set1_ps(2.f), t))), z = _mm512_mul_ps(q, q);
+    __m512 pl = _mm512_set1_ps(1.f / 13);
+    pl = _mm512_fmadd_ps(pl, z, _mm512_set1_ps(1.f / 11)); pl = _mm512_fmadd_ps(pl, z, _mm512_set1_ps(1.f / 9));
+    pl = _mm512_fmadd_ps(pl, z, _mm512_set1_ps(1.f / 7));  pl = _mm512_fmadd_ps(pl, z, _mm512_set1_ps(1.f / 5));
+    pl = _mm512_fmadd_ps(pl, z, _mm512_set1_ps(1.f / 3));  pl = _mm512_fmadd_ps(pl, z, _mm512_set1_ps(1.f));
+    __m512 sp = _mm512_fmadd_ps(_mm512_add_ps(q, q), pl, _mm512_max_ps(x, _mm512_setzero_ps()));
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, _mm512_set1_ps(20.f), _CMP_GT_OQ), sp, x);  // torch threshold 20
+}
+#endif
+
 // ---------- small ops ----------
+#ifdef __AVX512F__
+// C[M][64] (+)= A[M][K] * B[K][64], beta 0 or 1. Almost every conv/proj here has N = 64: one C row is 4 zmm, R rows stay in
+// registers for the whole K loop, B (the weights) is read as is: no packing, no C read-modify-write per tap (OpenBLAS: 70-85 GF).
+static inline __attribute__((always_inline)) void gemm64_rows(const int R, int K, const float *A, int lda, const float *B, float *C, int ldc, float beta) {
+    __m512 c[6][4];
+    for (int i = 0; i < R; i++) for (int j = 0; j < 4; j++) c[i][j] = beta != 0.f ? _mm512_loadu_ps(C + (long)i * ldc + 16 * j) : _mm512_setzero_ps();
+    for (int k = 0; k < K; k++) {
+        __m512 b0 = _mm512_loadu_ps(B + (long)k * 64), b1 = _mm512_loadu_ps(B + (long)k * 64 + 16), b2 = _mm512_loadu_ps(B + (long)k * 64 + 32), b3 = _mm512_loadu_ps(B + (long)k * 64 + 48);
+        for (int i = 0; i < R; i++) {
+            __m512 a = _mm512_set1_ps(A[(long)i * lda + k]);
+            c[i][0] = _mm512_fmadd_ps(a, b0, c[i][0]); c[i][1] = _mm512_fmadd_ps(a, b1, c[i][1]);
+            c[i][2] = _mm512_fmadd_ps(a, b2, c[i][2]); c[i][3] = _mm512_fmadd_ps(a, b3, c[i][3]);
+        }
+    }
+    for (int i = 0; i < R; i++) for (int j = 0; j < 4; j++) _mm512_storeu_ps(C + (long)i * ldc + 16 * j, c[i][j]);
+}
+static void gemm64(int M, int K, const float *A, int lda, const float *B, float *C, int ldc, float beta) {
+    int r = 0;
+    for (; r + 6 <= M; r += 6) gemm64_rows(6, K, A + (long)r * lda, lda, B, C + (long)r * ldc, ldc, beta);
+    A += (long)r * lda; C += (long)r * ldc;
+    switch (M - r) {
+    case 5: gemm64_rows(5, K, A, lda, B, C, ldc, beta); break;
+    case 4: gemm64_rows(4, K, A, lda, B, C, ldc, beta); break;
+    case 3: gemm64_rows(3, K, A, lda, B, C, ldc, beta); break;
+    case 2: gemm64_rows(2, K, A, lda, B, C, ldc, beta); break;
+    case 1: gemm64_rows(1, K, A, lda, B, C, ldc, beta); break;
+    }
+}
+#endif
 static inline void gemm(int M, int N, int K, const float *A, int lda, const float *B, int ldb, float *C, int ldc, float beta) {
     PT0();
+#ifdef __AVX512F__
+    if (N == 64 && ldb == 64) { gemm64(M, K, A, lda, B, C, ldc, beta); PT1(2); return; }
+#endif
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K, 1.f, A, lda, B, ldb, beta, C, ldc);
     PT1(2);
 }
@@ -175,7 +278,15 @@ static void mamba_w(MambaW *m, const char *pfx) {
     // A2 = A * log2(e) for exp2; vlim[d] = largest dt for which every state of channel d stays >= 2^-125
     float *A = W("%s.A", pfx); m->A2 = MALLOC(DI * NS * 4); m->vlim = MALLOC(DI * 4);
     for (int d = 0; d < DI; d++) {
-        float amax = 0; for (int n = 0; n < NS; n++) { m->A2[d * NS + n] = A[d * NS + n] * (float)M_LOG2E; amax = fmaxf(amax, -m->A2[d * NS + n]); }
+        float amax = 0;
+        for (int n = 0; n < NS; n++) {
+#ifdef __AVX512F__
+            float *a2 = &m->A2[n * DI + d];  // x86: A2 and the scan state are [NS][DI] (16 channels per zmm)
+#else
+            float *a2 = &m->A2[d * NS + n];
+#endif
+            *a2 = A[d * NS + n] * (float)M_LOG2E; amax = fmaxf(amax, -*a2);
+        }
         m->vlim[d] = amax > 0 ? 125.f / amax : 1e30f;
     }
     m->D = W("%s.D", pfx); m->inp = W("%s.in_proj.weight", pfx);
@@ -191,6 +302,16 @@ static void ms_init(MScratch *s, int L) {
 }
 // xc[r] = silu(bias + sum_k w[k] * src_k[r]); src_k row pointers may be NULL (zero history). ld of sources = DI.
 static inline void conv_silu_row(const MambaW *m, const float *s0, const float *s1, const float *s2, const float *s3, float *xc) {
+#ifdef __AVX512F__
+    for (int d = 0; d < DI; d += 16) {
+        __m512 acc = _mm512_loadu_ps(m->convb + d);
+        if (s0) acc = _mm512_fmadd_ps(_mm512_loadu_ps(m->convT + d), _mm512_loadu_ps(s0 + d), acc);
+        if (s1) acc = _mm512_fmadd_ps(_mm512_loadu_ps(m->convT + DI + d), _mm512_loadu_ps(s1 + d), acc);
+        if (s2) acc = _mm512_fmadd_ps(_mm512_loadu_ps(m->convT + 2 * DI + d), _mm512_loadu_ps(s2 + d), acc);
+        acc = _mm512_fmadd_ps(_mm512_loadu_ps(m->convT + 3 * DI + d), _mm512_loadu_ps(s3 + d), acc);
+        _mm512_storeu_ps(xc + d, z_silu(acc));
+    }
+#else
     for (int d = 0; d < DI; d += 4) {
         float32x4_t acc = vld1q_f32(m->convb + d);
         if (s0) acc = vfmaq_f32(acc, vld1q_f32(m->convT + d), vld1q_f32(s0 + d));
@@ -199,6 +320,7 @@ static inline void conv_silu_row(const MambaW *m, const float *s0, const float *
         acc = vfmaq_f32(acc, vld1q_f32(m->convT + 3 * DI + d), vld1q_f32(s3 + d));
         vst1q_f32(xc + d, v_silu(acc));
     }
+#endif
 }
 // x_proj, dt_proj, softplus(dt)
 static void mamba_proj(MambaW *m, MScratch *s, int L) {
@@ -210,7 +332,35 @@ static void mamba_proj(MambaW *m, MScratch *s, int L) {
 static void mamba_out(MambaW *m, MScratch *s, int L, float *out) {
     gemm(L, 64, DI, s->y, DI, m->outp, 64, out, 64, 0.f);
 }
-// One recurrence step for row r, channels [d0, d1) (multiples of 4); state h [DI][NS] (row's own state).
+#ifdef __AVX512F__
+// One recurrence step for row r, channels [d0, d1) (multiples of 16); state h [NS][DI] (row's own state).
+// Per 16 channels, n = 0..15: h = 2^(dt*A2[n]) * h + B[n]*dt*u; y += h * C[n]. B[n], C[n] are broadcasts: no horizontal sums.
+static void ssm_row(const MambaW *m, MScratch *s, int r, float *h, int d0, int d1, long pf) {
+    PT0();
+    _mm_setcsr(_mm_getcsr() | 0x8040);  // FTZ | DAZ on whichever thread runs the scan (1 thread: the caller)
+    const float *raw = s->dt + (long)r * DI, *u = s->xc + (long)r * DI, *z = s->z + (long)r * DI;
+    const float *B = s->dbl + (long)r * NDBL + 4, *Cc = B + NS, *A2 = m->A2;
+    float *yr = s->y + (long)r * DI; float dtv[DI] __attribute__((aligned(64))), gz[DI] __attribute__((aligned(64)));
+    // softplus / gate in their own pass (as on NEON)
+    for (int d = d0; d < d1; d += 16) { _mm512_storeu_ps(dtv + d, z_softplus(_mm512_loadu_ps(raw + d))); _mm512_storeu_ps(gz + d, z_silu(_mm512_loadu_ps(z + d))); }
+    PT1(1);
+    for (int d = d0; d < d1; d += 16) {
+        __m512 v = _mm512_loadu_ps(dtv + d), uu = _mm512_loadu_ps(u + d), du = _mm512_mul_ps(v, uu);
+        __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(m->D + d), uu);
+        for (int n = 0; n < NS; n++) {
+            float *hn = h + n * DI + d;
+            if (pf) _mm_prefetch((const char *)(hn + pf), _MM_HINT_T1);  // time-style: state of the row after next
+            __m512 e = exp2_l16(_mm512_mul_ps(v, _mm512_loadu_ps(A2 + n * DI + d)));
+            __m512 st = _mm512_fmadd_ps(e, _mm512_loadu_ps(hn), _mm512_mul_ps(_mm512_set1_ps(B[n]), du));
+            _mm512_storeu_ps(hn, st);
+            acc = _mm512_fmadd_ps(st, _mm512_set1_ps(Cc[n]), acc);
+        }
+        _mm512_storeu_ps(yr + d, _mm512_mul_ps(acc, _mm512_loadu_ps(gz + d)));
+    }
+    PT1(0);
+}
+#else
+// One recurrence step for row r, channels [d0, d1) (multiples of 4); state h [DI][NS] (row's own state). pf: x86 prefetch distance (floats), unused here.
 // Fused per 4 channels: dt = softplus(raw), decay 2^(dt*A2), state update, readout, + D*u, gate by silu(z).
 #define SSM_CH(EXP, k, dd)                                                                                        \
     {                                                                                                             \
@@ -223,7 +373,7 @@ static void mamba_out(MambaW *m, MScratch *s, int L, float *out) {
         vst1q_f32(hd, h0); vst1q_f32(hd + 4, h1); vst1q_f32(hd + 8, h2); vst1q_f32(hd + 12, h3);                  \
         a[k] = vaddq_f32(vfmaq_f32(vmulq_f32(h0, c0), h1, c1), vfmaq_f32(vmulq_f32(h2, c2), h3, c3));            \
     }
-static void ssm_row(const MambaW *m, MScratch *s, int r, float *h, int d0, int d1) {
+static void ssm_row(const MambaW *m, MScratch *s, int r, float *h, int d0, int d1, long pf) {
     PT0();
     const float *raw = s->dt + (long)r * DI, *u = s->xc + (long)r * DI, *z = s->z + (long)r * DI;
     const float *B = s->dbl + (long)r * NDBL + 4, *Cc = B + NS, *A2 = m->A2;
@@ -250,6 +400,7 @@ static void ssm_row(const MambaW *m, MScratch *s, int r, float *h, int d0, int d
     }
     PT1(0);
 }
+#endif
 // in_proj split: x part -> xdst (ld DI), z part -> zdst (ld DI)
 static void in_proj(MambaW *m, const float *x, int L, float *xdst, float *zdst) {
     gemm(L, DI, 64, x, 64, m->inp, 2 * DI, xdst, DI, 0.f);
@@ -268,16 +419,25 @@ typedef struct {
     _Atomic uint64_t ticket;  // region << 32 | next task index (0xFFFFFFFF = closed)
     _Atomic int done, sleepers, started;
     int ntask; uint32_t region; void (^fn)(int);
-    dispatch_semaphore_t wake;
+    Sem wake;
 } Pool;
 static Pool g_pool;
 static double g_rt_period, g_rt_comp;
 void re_set_realtime(double period_ms, double comp_ms) { g_rt_period = period_ms; g_rt_comp = comp_ms; }
+#ifdef __APPLE__
 static os_workgroup_t g_wg;  // CoreAudio IO workgroup of the output device (live mode), joined by workers
 void re_set_workgroup(void *wg) { g_wg = (os_workgroup_t)wg; }
+#endif
 
 // Put the calling thread in the Mach real-time class (like CoreAudio IO threads): it must finish
 // `comp_ms` of work every `period_ms`. Keeps the hop on a performance core when the Mac is busy.
+#ifndef __APPLE__
+// Windows: MMCSS "Pro Audio" (boosted priority, short timer-resolution holds); period and computation are not used.
+int re_rt_self(double period_ms, double comp_ms) {
+    DWORD idx = 0; SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    return AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx) ? 0 : -1;
+}
+#else
 int re_rt_self(double period_ms, double comp_ms) {
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
     double ticks_per_ms = 1e6 * tb.denom / tb.numer;
@@ -287,6 +447,7 @@ int re_rt_self(double period_ms, double comp_ms) {
     return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
                              (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
 }
+#endif
 static void pool_claim(Pool *P, uint32_t region) {
     for (;;) {
         uint64_t t = atomic_load(&P->ticket);
@@ -298,22 +459,28 @@ static void pool_claim(Pool *P, uint32_t region) {
 }
 static void *worker_main(void *arg) {
     Pool *P = arg;
+#ifndef __APPLE__
+    _mm_setcsr(_mm_getcsr() | 0x8040);  // FTZ | DAZ
+#endif
     if (g_rt_period > 0) re_rt_self(g_rt_period, g_rt_comp);
+#ifdef __APPLE__
     else pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     int joined = 0; os_workgroup_join_token_s tok;
-    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
-    uint64_t spin_ticks = (uint64_t)(0.3e6 * tb.denom / tb.numer);  // 0.3 ms
+#endif
+    uint64_t spin_ticks = (uint64_t)(0.3 * ticks_per_ms());  // 0.3 ms
     uint32_t seen = 0;
     for (;;) {
-        uint64_t t, t0 = mach_absolute_time();
+        uint64_t t, t0 = ticks();
         while ((uint32_t)((t = atomic_load(&P->ticket)) >> 32) == seen) {
-            if (mach_absolute_time() - t0 < spin_ticks) continue;
+            if (ticks() - t0 < spin_ticks) continue;
             atomic_fetch_add(&P->sleepers, 1);
-            if ((uint32_t)(atomic_load(&P->ticket) >> 32) == seen) dispatch_semaphore_wait(P->wake, DISPATCH_TIME_FOREVER);
+            if ((uint32_t)(atomic_load(&P->ticket) >> 32) == seen) SEM_WAIT(P->wake);
             atomic_fetch_sub(&P->sleepers, 1);
-            t0 = mach_absolute_time();
+            t0 = ticks();
         }
+#ifdef __APPLE__
         if (!joined && g_wg) { joined = 1; if (os_workgroup_join(g_wg, &tok)) fprintf(stderr, "warning: worker could not join audio workgroup\n"); }
+#endif
         seen = (uint32_t)(t >> 32);
         pool_claim(P, seen);
     }
@@ -352,14 +519,14 @@ typedef struct {
 static void pfor_impl(Engine *e, int n, void (^fn)(int)) {
     if (e->threads < 2 || n < 2) { for (int i = 0; i < n; i++) fn(i); return; }
     Pool *P = &g_pool;
-    if (!P->wake) P->wake = dispatch_semaphore_create(0);
+    if (!P->wake) P->wake = SEM_NEW();
     while (atomic_load(&P->started) < e->threads - 1) {
         pthread_t th; pthread_create(&th, NULL, worker_main, P); pthread_detach(th); atomic_fetch_add(&P->started, 1);
     }
     P->fn = fn; P->ntask = n; atomic_store(&P->done, 0);
     uint32_t region = ++P->region;
     atomic_store(&P->ticket, (uint64_t)region << 32);
-    for (int s = atomic_load(&P->sleepers); s > 0; s--) dispatch_semaphore_signal(P->wake);
+    for (int s = atomic_load(&P->sleepers); s > 0; s--) SEM_POST(P->wake);
     pool_claim(P, region);
     while (atomic_load(&P->done) < n) {}
     atomic_store(&P->ticket, (uint64_t)region << 32 | 0xFFFFFFFFu);  // close before fn/ntask change
@@ -428,7 +595,7 @@ static void time_rows(Engine *e, Block *b, float *x, int r0, int r1, TJob *J) {
     in_proj(&b->tm, xs, n, hk[3], s->z);   // x part written straight into the history ring
     { PT0(); for (int r = 0; r < n; r++) conv_silu_row(&b->tm, hk[0] + r * DI, hk[1] + r * DI, hk[2] + r * DI, hk[3] + r * DI, s->xc + (long)r * DI); PT1(5); }
     mamba_proj(&b->tm, s, n);
-    for (int r = 0; r < n; r++) ssm_row(&b->tm, s, r, b->ssm + (long)(r0 + r) * DI * NS, 0, DI);
+    for (int r = 0; r < n; r++) ssm_row(&b->tm, s, r, b->ssm + (long)(r0 + r) * DI * NS, 0, DI, 4 * DI * NS);
     float *o = J->o, *p = J->p;
     mamba_out(&b->tm, s, n, o);
     for (int i = 0; i < n * 64; i++) o[i] += xs[i];                 // mamba(x) + x
@@ -463,10 +630,10 @@ static void block_run(Engine *e, Block *b, float *x /* [Fm][64] in/out */) {
         mamba_proj(MW(j), &sub, n);
     });
     // 3) selective scan: sequential over the Fm rows, independent per channel
+    memset(e->fj[0].h, 0, DI * NS * 4); memset(e->fj[1].h, 0, DI * NS * 4);  // [NS][DI] on x86: reset whole, not per channel chunk
     pfor(e, 2 * DCH, ^(int k) {
         int j = k / DCH, d0 = (k % DCH) * (DI / DCH), d1 = d0 + DI / DCH; FJob *J = &e->fj[j];
-        memset(J->h + (long)d0 * NS, 0, (long)(d1 - d0) * NS * 4);
-        for (int p = 0; p < Fm; p++) ssm_row(MW(j), &J->ms, p, J->h, d0, d1);
+        for (int p = 0; p < Fm; p++) ssm_row(MW(j), &J->ms, p, J->h, d0, d1, 0);
     });
     // 4) out_proj + residual into the concat buffer (bw rows flipped back)
     pfor(e, 2 * NC, ^(int k) {
@@ -488,6 +655,11 @@ static void block_run(Engine *e, Block *b, float *x /* [Fm][64] in/out */) {
 // ---------- public API ----------
 void *re_create(const char *weights, int nb, int layers) {
     if (!g_t && load_weights(weights)) return NULL;
+#ifdef __AVX512F__
+    for (int j = 0; j < 16; j++) g_lut16[j] = (float)exp2(j / 16.0);
+    openblas_set_num_threads(1);  // the engine does its own threading
+    _mm_setcsr(_mm_getcsr() | 0x8040);
+#endif
     if (layers < 1 || layers > 12 || nb < 8) return NULL;
     Engine *e = CALLOC(1, sizeof(Engine));
     e->nb = nb; e->Fin = nb + 2; e->Fm = (e->Fin - 3) / 2 + 1; e->layers = layers;
@@ -601,14 +773,16 @@ static int make_even(int v) { return v % 2 ? v + 1 : v; }
 void *re_live_create(const char *weights, int sr, int layers) {
     Live *L = CALLOC(1, sizeof(Live));
     L->sr = sr; L->hop = make_even(160 * sr / 8000); L->nfft = make_even(320 * sr / 8000); L->nb = L->nfft / 2 + 1;
-    if (L->nfft != 2 * L->hop) { free(L); return NULL; }
-    L->eng = re_create(weights, L->nb, layers); if (!L->eng) { free(L); return NULL; }
+    if (L->nfft != 2 * L->hop) { FREE(L); return NULL; }
+    L->eng = re_create(weights, L->nb, layers); if (!L->eng) { FREE(L); return NULL; }
     int N = L->nfft, H = L->hop, nb = L->nb; L->enhanced = 1;
     L->win = MALLOC(N * 4); L->env = MALLOC(H * 4);
     for (int n = 0; n < N; n++) L->win[n] = (float)(0.5 - 0.5 * cos(2 * M_PI * n / N));  // torch.hann_window (periodic)
     for (int n = 0; n < H; n++) L->env[n] = L->win[n] * L->win[n] + L->win[n + H] * L->win[n + H];
+#ifdef __APPLE__
     L->fft_f = vDSP_DFT_zrop_CreateSetup(NULL, N, vDSP_DFT_FORWARD);
     L->fft_i = L->fft_f ? vDSP_DFT_zrop_CreateSetup(L->fft_f, N, vDSP_DFT_INVERSE) : NULL;
+#endif  // elsewhere fft_f/fft_i stay NULL: DFT matrices
     if (L->fft_i) { L->ev = CALLOC(N / 2, 4); L->od = CALLOC(N / 2, 4); L->Or = CALLOC(N / 2, 4); L->Oi = CALLOC(N / 2, 4); }
     else {
     L->fwd_c = MALLOC((long)nb * N * 4); L->fwd_s = MALLOC((long)nb * N * 4);
@@ -634,10 +808,12 @@ void re_live_process(void *lp, const float *x, float *out) {
     for (int n = 0; n < H; n++) { L->frame[n] = L->inbuf[n] * L->win[n]; L->frame[n + H] = x[n] * L->win[n + H]; }
     memcpy(L->inbuf, x, H * 4);
     if (L->fft_f) {  // zrop: even/odd samples in, packed out (DC real in Or[0], Nyquist real in Oi[0]), scaled by 2
+#ifdef __APPLE__
         DSPSplitComplex z = {L->ev, L->od}; vDSP_ctoz((const DSPComplex *)L->frame, 2, &z, 1, N / 2);
         vDSP_DFT_Execute(L->fft_f, L->ev, L->od, L->Or, L->Oi);
         float h = 0.5f; vDSP_vsmul(L->Or, 1, &h, L->re, 1, N / 2); vDSP_vsmul(L->Oi, 1, &h, L->im, 1, N / 2);
         L->re[N / 2] = L->im[0]; L->im[0] = 0.f; L->im[N / 2] = 0.f;
+#endif
     } else {
         cblas_sgemv(CblasRowMajor, CblasNoTrans, nb, N, 1.f, L->fwd_c, N, L->frame, 1, 0.f, L->re, 1);
         cblas_sgemv(CblasRowMajor, CblasNoTrans, nb, N, 1.f, L->fwd_s, N, L->frame, 1, 0.f, L->im, 1);
@@ -652,10 +828,12 @@ void re_live_process(void *lp, const float *x, float *out) {
     if (zeros * 2 > nb) memset(L->mo, 0, nb * 4);  // NVIDIA sweep-artifact guard
     for (int k = 0; k < nb; k++) { L->re[k] = L->mo[k] * cosf(L->po[k]); L->im[k] = L->mo[k] * sinf(L->po[k]); }
     if (L->fft_i) {  // packed in, even/odd out, scaled by N (irfft = 1/N): fold 1/N into the window below
+#ifdef __APPLE__
         memcpy(L->ev, L->re, N / 2 * 4); memcpy(L->od, L->im, N / 2 * 4); L->od[0] = L->re[N / 2];
         vDSP_DFT_Execute(L->fft_i, L->ev, L->od, L->Or, L->Oi);
         DSPSplitComplex z = {L->Or, L->Oi}; vDSP_ztoc(&z, 1, (DSPComplex *)L->y, 2, N / 2);
         float s = 1.f / N; vDSP_vsmul(L->y, 1, &s, L->y, 1, N);
+#endif
     } else {
         cblas_sgemv(CblasRowMajor, CblasNoTrans, N, nb, 1.f, L->inv_c, nb, L->re, 1, 0.f, L->y, 1);
         cblas_sgemv(CblasRowMajor, CblasNoTrans, N, nb, 1.f, L->inv_s, nb, L->im, 1, 1.f, L->y, 1);
