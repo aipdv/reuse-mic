@@ -63,7 +63,11 @@ static const char *weights_path(void) {
 }
 // default worker count by model rate (M3 Air, 4 layers): the hop must stay well under the 15 ms real-time budget,
 // or macOS demotes the thread. 16 kHz: 1 (9 ms), 24/32 kHz: 2 (7/9 ms), 48 kHz: 4 (8.7 ms; 2 threads hit 13 ms and glitch).
+#ifdef _WIN32
+static int auto_threads(int rate) { return rate > 16000 ? 2 : 1; }  // 2 physical cores; hyperthreads share one FMA unit
+#else
 static int auto_threads(int rate) { return rate > 32000 ? 4 : rate > 16000 ? 2 : 1; }
+#endif
 static int cmp_d(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
 #ifdef __APPLE__
 static double now_ms(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return mach_absolute_time() * (double)tb.numer / tb.denom / 1e6; }

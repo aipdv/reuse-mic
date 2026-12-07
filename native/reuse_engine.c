@@ -496,7 +496,7 @@ static void in_proj(MambaW *m, const float *x, int L, float *xdst, float *zdst) 
 #define DCH 4  // channel chunks per direction in the frequency scan (64 channels each)
 typedef struct {
     _Atomic uint64_t ticket;  // region << 32 | next task index (0xFFFFFFFF = closed)
-    _Atomic int done, sleepers, started;
+    _Atomic int done, sleepers, started, wid;
     int ntask; uint32_t region; void (^fn)(int);
     Sem wake;
 } Pool;
@@ -515,6 +515,15 @@ void re_set_workgroup(void *wg) { g_wg = (os_workgroup_t)wg; }
 int re_rt_self(double period_ms, double comp_ms) {
     DWORD idx = 0; SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     return AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx) ? 0 : -1;
+}
+// Pin the calling thread to physical core k (first logical CPU of the k-th core): hyperthreads share one FMA unit.
+static void pin_core(int k) {
+    DWORD n = 0; GetLogicalProcessorInformation(NULL, &n);
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION *pi = malloc(n);
+    if (!pi || !GetLogicalProcessorInformation(pi, &n)) { free(pi); return; }
+    for (DWORD i = 0, c = 0; i < n / sizeof *pi; i++) if (pi[i].Relationship == RelationProcessorCore && c++ == (DWORD)k) {
+        ULONG_PTR m = pi[i].ProcessorMask; SetThreadAffinityMask(GetCurrentThread(), m & -m); break; }
+    free(pi);
 }
 #else
 int re_rt_self(double period_ms, double comp_ms) {
@@ -542,6 +551,10 @@ static void *worker_main(void *arg) {
     _mm_setcsr(_mm_getcsr() | 0x8040);  // FTZ | DAZ
 #endif
     if (g_rt_period > 0) re_rt_self(g_rt_period, g_rt_comp);
+#ifndef __APPLE__
+    else re_rt_self(0, 0);
+    pin_core((int)(intptr_t)P->wid++ + 1);  // main thread (the caller) takes core 0
+#endif
 #ifdef __APPLE__
     else pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     int joined = 0; os_workgroup_join_token_s tok;
@@ -602,6 +615,9 @@ static void pfor_impl(Engine *e, int n, void (^fn)(int)) {
     while (atomic_load(&P->started) < e->threads - 1) {
         pthread_t th; pthread_create(&th, NULL, worker_main, P); pthread_detach(th); atomic_fetch_add(&P->started, 1);
     }
+#ifndef __APPLE__
+    static int pinned; if (!pinned) { pinned = 1; pin_core(0); }
+#endif
     P->fn = fn; P->ntask = n; atomic_store(&P->done, 0);
     uint32_t region = ++P->region;
     atomic_store(&P->ticket, (uint64_t)region << 32);
