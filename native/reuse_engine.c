@@ -46,6 +46,7 @@ static void *pin(void *p, size_t n) { if (p && n) mlock(p, n); return p; }
 #include <avrt.h>
 #include <cblas.h>
 #include "neon_x86.h"
+#include "pocketfft.h"
 typedef void *vDSP_DFT_Setup;
 typedef HANDLE Sem;
 #define SEM_NEW() CreateSemaphoreA(NULL, 0, 0x7fffffff, NULL)
@@ -414,7 +415,8 @@ static void mamba_out(MambaW *m, MScratch *s, int L, float *out) {
 #ifdef __AVX512F__
 // One recurrence step for row r, channels [d0, d1) (multiples of 16); state h [NS][DI] (row's own state).
 // Per 16 channels, n = 0..15: h = 2^(dt*A2[n]) * h + B[n]*dt*u; y += h * C[n]. B[n], C[n] are broadcasts: no horizontal sums.
-static void ssm_row(const MambaW *m, MScratch *s, int r, float *h, int d0, int d1, long pf) {
+// half: state h is fp16 (the time-mamba state, Fm x DI x NS, is 8 MB per layer at 48 kHz: the hop is memory bound on it)
+static inline __attribute__((always_inline)) void ssm_body(const MambaW *m, MScratch *s, int r, void *hv, int d0, int d1, long pf, const int half) {
     PT0();
     _mm_setcsr(_mm_getcsr() | 0x8040);  // FTZ | DAZ on whichever thread runs the scan (1 thread: the caller)
     const float *raw = s->dt + (long)r * DI, *u = s->xc + (long)r * DI, *z = s->z + (long)r * DI;
@@ -427,17 +429,22 @@ static void ssm_row(const MambaW *m, MScratch *s, int r, float *h, int d0, int d
         __m512 v = _mm512_loadu_ps(dtv + d), uu = _mm512_loadu_ps(u + d), du = _mm512_mul_ps(v, uu);
         __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(m->D + d), uu);
         for (int n = 0; n < NS; n++) {
-            float *hn = h + n * DI + d;
-            if (pf) _mm_prefetch((const char *)(hn + pf), _MM_HINT_T1);  // time-style: state of the row after next
+            long o = n * DI + d; float *hf = (float *)hv + o; uint16_t *hh = (uint16_t *)hv + o;
+            if (pf) _mm_prefetch(half ? (const char *)(hh + pf) : (const char *)(hf + pf), _MM_HINT_T1);  // time-style: state of the row after next
             __m512 e = exp2_l16(_mm512_mul_ps(v, _mm512_loadu_ps(A2 + n * DI + d)));
-            __m512 st = _mm512_fmadd_ps(e, _mm512_loadu_ps(hn), _mm512_mul_ps(_mm512_set1_ps(B[n]), du));
-            _mm512_storeu_ps(hn, st);
+            __m512 h0 = half ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)hh)) : _mm512_loadu_ps(hf);
+            __m512 st = _mm512_fmadd_ps(e, h0, _mm512_mul_ps(_mm512_set1_ps(B[n]), du));
+            if (half) _mm256_storeu_si256((__m256i *)hh, _mm512_cvtps_ph(st, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            else _mm512_storeu_ps(hf, st);
             acc = _mm512_fmadd_ps(st, _mm512_set1_ps(Cc[n]), acc);
         }
         _mm512_storeu_ps(yr + d, _mm512_mul_ps(acc, _mm512_loadu_ps(gz + d)));
     }
     PT1(0);
 }
+static void ssm_row(const MambaW *m, MScratch *s, int r, float *h, int d0, int d1, long pf) { ssm_body(m, s, r, h, d0, d1, pf, 0); }
+typedef uint16_t TState;
+static void ssm_row_t(const MambaW *m, MScratch *s, int r, TState *h, int d0, int d1, long pf) { ssm_body(m, s, r, h, d0, d1, pf, 1); }
 #else
 // One recurrence step for row r, channels [d0, d1) (multiples of 4); state h [DI][NS] (row's own state). pf: x86 prefetch distance (floats), unused here.
 // Fused per 4 channels: dt = softplus(raw), decay 2^(dt*A2), state update, readout, + D*u, gate by silu(z).
@@ -479,6 +486,8 @@ static void ssm_row(const MambaW *m, MScratch *s, int r, float *h, int d0, int d
     }
     PT1(0);
 }
+typedef float TState;
+#define ssm_row_t ssm_row
 #endif
 // in_proj split: x part -> xdst (ld DI), z part -> zdst (ld DI)
 static void in_proj(MambaW *m, const float *x, int L, float *xdst, float *zdst) {
@@ -584,7 +593,7 @@ typedef struct {
     MambaW tm; float *tproj_w, *tproj_b, *tln_w, *tln_b;
     MambaW fw, bw; float *fproj_w, *fproj_b, *fln_w, *fln_b;
     float *conv_hist;  // 4 x Fm x DI ring of in_proj x-part (time direction)
-    float *ssm;        // Fm x DI x NS
+    TState *ssm;       // Fm x DI x NS (fp16 on x86)
 } Block;
 typedef struct {
     float *w, *b, *lnw, *lnb, *pa;              // up_conv1: [3][64][128]
@@ -690,7 +699,7 @@ static void time_rows(Engine *e, Block *b, float *x, int r0, int r1, TJob *J) {
     in_proj(&b->tm, xs, n, hk[3], s->z);   // x part written straight into the history ring
     { PT0(); for (int r = 0; r < n; r++) conv_silu_row(&b->tm, hk[0] + r * DI, hk[1] + r * DI, hk[2] + r * DI, hk[3] + r * DI, s->xc + (long)r * DI); PT1(5); }
     mamba_proj(&b->tm, s, n);
-    for (int r = 0; r < n; r++) ssm_row(&b->tm, s, r, b->ssm + (long)(r0 + r) * DI * NS, 0, DI, 4 * DI * NS);
+    for (int r = 0; r < n; r++) ssm_row_t(&b->tm, s, r, b->ssm + (long)(r0 + r) * DI * NS, 0, DI, 4 * DI * NS);
     float *o = J->o, *p = J->p;
     mamba_out(&b->tm, s, n, o);
     for (int i = 0; i < n * 64; i++) o[i] += xs[i];                 // mamba(x) + x
@@ -778,7 +787,7 @@ void *re_create(const char *weights, int nb, int layers) {
         snprintf(p, sizeof p, "TSMamba.%d.freq_mamba.backward_blocks", l); mamba_w(&b->bw, p);
         b->fproj_w = W("TSMamba.%d.freq_mamba.output_proj.weight", l); b->fproj_b = W("TSMamba.%d.freq_mamba.output_proj.bias", l);
         b->fln_w = W("TSMamba.%d.freq_mamba.norm.weight", l); b->fln_b = W("TSMamba.%d.freq_mamba.norm.bias", l);
-        b->conv_hist = CALLOC((long)4 * Fm * DI, sizeof(float)); b->ssm = CALLOC((long)Fm * DI * NS, sizeof(float));
+        b->conv_hist = CALLOC((long)4 * Fm * DI, sizeof(float)); b->ssm = CALLOC((long)Fm * DI * NS, sizeof(TState));
     }
     char p[64];
     snprintf(p, sizeof p, "mask_decoder_list.%d", layers - 1); decoder_init(&e->dmag, Fm, p, 1);
@@ -803,7 +812,7 @@ void re_reset(void *ep) {
     Engine *e = ep; int Fin = e->Fin, Fm = e->Fm; e->t = 0;
     memset(e->in_ring, 0, (long)3 * (Fin + 2) * 2 * 4);
     memset(e->edense.ring, 0, (long)RING * (Fin + 2) * 256 * 4);
-    for (int l = 0; l < e->layers; l++) { memset(e->blk[l].conv_hist, 0, (long)4 * Fm * DI * 4); memset(e->blk[l].ssm, 0, (long)Fm * DI * NS * 4); }
+    for (int l = 0; l < e->layers; l++) { memset(e->blk[l].conv_hist, 0, (long)4 * Fm * DI * 4); memset(e->blk[l].ssm, 0, (long)Fm * DI * NS * sizeof(TState)); }
     Decoder *ds[2] = {&e->dmag, &e->dpha};
     for (int i = 0; i < 2; i++) { memset(ds[i]->dense.ring, 0, (long)RING * (Fm + 2) * 256 * 4); memset(ds[i]->ring2, 0, (long)3 * 2 * Fm * 64 * 4); }
 }
@@ -864,7 +873,7 @@ int re_dims(void *ep, int *Fin, int *Fm) { Engine *e = ep; *Fin = e->Fin; *Fm = 
 // (44.1/22.05 kHz; at 48 kHz the matrices would be 29 MB of pinned memory and a 29 MB read per hop).
 typedef struct {
     void *eng; int sr, hop, nfft, nb, enhanced;
-    vDSP_DFT_Setup fft_f, fft_i; float *ev, *od, *Or, *Oi;
+    vDSP_DFT_Setup fft_f, fft_i; float *ev, *od, *Or, *Oi; double *db;  // db: pocketfft buffer (Windows)
     float *win, *env, *inbuf, *tail, *fwd_c, *fwd_s, *inv_c, *inv_s, *frame, *re, *im, *mag, *pha, *mo, *po, *y;
 } Live;
 
@@ -882,7 +891,9 @@ void *re_live_create(const char *weights, int sr, int layers) {
 #ifdef __APPLE__
     L->fft_f = vDSP_DFT_zrop_CreateSetup(NULL, N, vDSP_DFT_FORWARD);
     L->fft_i = L->fft_f ? vDSP_DFT_zrop_CreateSetup(L->fft_f, N, vDSP_DFT_INVERSE) : NULL;
-#endif  // elsewhere fft_f/fft_i stay NULL: DFT matrices
+#else  // pocketfft real FFT (any n_fft): the 48 kHz matrices cost ~2 ms of memory reads per hop
+    L->fft_f = L->fft_i = make_rfft_plan(N); L->db = MALLOC(N * sizeof(double));
+#endif
     if (L->fft_i) { L->ev = CALLOC(N / 2, 4); L->od = CALLOC(N / 2, 4); L->Or = CALLOC(N / 2, 4); L->Oi = CALLOC(N / 2, 4); }
     else {
     L->fwd_c = MALLOC((long)nb * N * 4); L->fwd_s = MALLOC((long)nb * N * 4);
@@ -913,6 +924,11 @@ void re_live_process(void *lp, const float *x, float *out) {
         vDSP_DFT_Execute(L->fft_f, L->ev, L->od, L->Or, L->Oi);
         float h = 0.5f; vDSP_vsmul(L->Or, 1, &h, L->re, 1, N / 2); vDSP_vsmul(L->Oi, 1, &h, L->im, 1, N / 2);
         L->re[N / 2] = L->im[0]; L->im[0] = 0.f; L->im[N / 2] = 0.f;
+#else  // FFTPACK order: r0, r1, i1, ..., r(N/2)
+        for (int n = 0; n < N; n++) L->db[n] = L->frame[n];
+        rfft_forward(L->fft_f, L->db, 1.0);
+        L->re[0] = (float)L->db[0]; L->im[0] = 0.f; L->re[N / 2] = (float)L->db[N - 1]; L->im[N / 2] = 0.f;
+        for (int k = 1; k < N / 2; k++) { L->re[k] = (float)L->db[2 * k - 1]; L->im[k] = (float)L->db[2 * k]; }
 #endif
     } else {
         cblas_sgemv(CblasRowMajor, CblasNoTrans, nb, N, 1.f, L->fwd_c, N, L->frame, 1, 0.f, L->re, 1);
@@ -933,6 +949,11 @@ void re_live_process(void *lp, const float *x, float *out) {
         vDSP_DFT_Execute(L->fft_i, L->ev, L->od, L->Or, L->Oi);
         DSPSplitComplex z = {L->Or, L->Oi}; vDSP_ztoc(&z, 1, (DSPComplex *)L->y, 2, N / 2);
         float s = 1.f / N; vDSP_vsmul(L->y, 1, &s, L->y, 1, N);
+#else  // irfft ignores im[0] and im[N/2], like torch
+        L->db[0] = L->re[0]; L->db[N - 1] = L->re[N / 2];
+        for (int k = 1; k < N / 2; k++) { L->db[2 * k - 1] = L->re[k]; L->db[2 * k] = L->im[k]; }
+        rfft_backward(L->fft_i, L->db, 1.0 / N);
+        for (int n = 0; n < N; n++) L->y[n] = (float)L->db[n];
 #endif
     } else {
         cblas_sgemv(CblasRowMajor, CblasNoTrans, N, nb, 1.f, L->inv_c, nb, L->re, 1, 0.f, L->y, 1);

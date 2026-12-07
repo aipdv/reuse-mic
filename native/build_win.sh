@@ -11,5 +11,5 @@ if [ ! -s reuse_rt.bin ]; then  # weights: numpy-only exporter, no torch
   uv run -q --no-project --with numpy python -I export_weights_np.py "${REUSE_SAFETENSORS:-C:/Users/prada/.bb/thread-storage/thr_mwicvhd6fy/w/model.safetensors}" reuse_rt.bin || exit 1
 fi
 cp $OB/bin/libopenblas.dll . &&
-"$CC" -O3 -ffast-math -march=icelake-client -fblocks -Wno-deprecated-declarations -I$OB/include -o reuse.exe reuse_cli.c reuse_engine.c \
+"$CC" -O3 -ffast-math -march=icelake-client -fblocks -Wno-deprecated-declarations -I$OB/include -o reuse.exe reuse_cli.c reuse_engine.c pocketfft.c \
   -L$OB/lib -lopenblas -lavrt -lwinmm -lpthread
