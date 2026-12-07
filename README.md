@@ -104,3 +104,14 @@ Rebuild: `./build.sh`. Kernel tools and A/B helpers: `native/lab/` (scan microbe
 - `docs/`: README images. Charts: `uv run --with matplotlib --with soundfile docs/make_figures.py RAW.wav CLEAN.wav`.
 
 License: the code in this repo is MIT (see `LICENSE`). The model weights are NVIDIA One-Way Noncommercial (NSCLv1) and are not included; use them for personal demos only.
+
+## Windows
+
+```
+sh native/build_win.sh                                   # llvm-mingw clang, OpenBLAS, miniaudio (WASAPI)
+native\reuse.exe devices                                 # list mics and outputs
+native\reuse.exe live --output "CABLE Input"             # mic -> RE-USE -> VB-Audio Virtual Cable (pick "CABLE Output" as the mic in your app)
+native\reuse.exe live --input-file in.wav --seconds 15   # feed a file instead of a mic
+```
+
+Needs the [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) driver for the virtual mic. Same flags as macOS.
