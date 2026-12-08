@@ -12,4 +12,4 @@ if [ ! -s reuse_rt.bin ]; then  # weights: numpy-only exporter, no torch
 fi
 cp $OB/bin/libopenblas.dll . &&
 "$CC" -O3 -ffast-math -march=icelake-client -fblocks -Wno-deprecated-declarations -I$OB/include -o reuse.exe reuse_cli.c reuse_engine.c pocketfft.c \
-  -L$OB/lib -lopenblas -lavrt -lwinmm -lpthread
+  -L$OB/lib -lopenblas -lavrt -lwinmm -Wl,-Bstatic -lpthread -Wl,-Bdynamic  # static winpthread: exe runs outside the mingw shell
