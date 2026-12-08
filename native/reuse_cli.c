@@ -343,7 +343,7 @@ static int cmd_devices(void) {
 typedef struct {
     Ring in_ring, out_ring; HANDLE ev; void *live; int hop, rate;
     volatile int stop, feed_done; _Atomic int underruns, overruns; long hops, late, late_at[16]; double *proc_ms; long proc_cap;
-    float *tap; long tap_n, tap_cap; const char *feed_path; double feed_rate; int realtime;
+    float *tap; long tap_n, tap_cap; const char *feed_path; double feed_rate; int realtime, loop_feed;
 } App;
 static App g;
 
@@ -381,7 +381,7 @@ static void *feeder(void *arg) {
     int chunk = g.rate / 100; float *b = calloc(chunk, 4); double t = now_ms();
     while (!g.stop) {
         ma_uint64 n = 0; ma_decoder_read_pcm_frames(&dec, b, chunk, &n);
-        if (!n) break;
+        if (!n) { if (!g.loop_feed) break; ma_decoder_seek_to_pcm_frame(&dec, 0); continue; }
         ring_write(&g.in_ring, b, (int)n); SetEvent(g.ev);
         t += 10.0; double w = t - now_ms(); if (w > 0) Sleep((DWORD)w);
     }
@@ -392,7 +392,7 @@ static BOOL WINAPI on_ctrlc(DWORD t) { g.stop = 1; return TRUE; }
 static int cmd_live(int argc, char **argv) {
     const char *in_name = arg_s(argc, argv, "--input", NULL), *out_name = arg_s(argc, argv, "--output", "CABLE Input");
     g.rate = arg_i(argc, argv, "--rate", 16000); int layers = arg_i(argc, argv, "--layers", 4), secs = arg_i(argc, argv, "--seconds", 0);
-    g.feed_path = arg_s(argc, argv, "--input-file", NULL); g.feed_rate = arg_i(argc, argv, "--feed-rate", 48000);  // feed rate is informational: the decoder resamples
+    g.feed_path = arg_s(argc, argv, "--input-file", NULL); g.feed_rate = arg_i(argc, argv, "--feed-rate", 48000); g.loop_feed = secs > 0;  // feed rate is informational: the decoder resamples
     if (!ctx_open()) return 1;
     const ma_device_info *din = g.feed_path ? NULL : find_dev(in_name, 1), *dout = find_dev(out_name, 0);
     if ((!din && !g.feed_path) || !dout) { fprintf(stderr, "device not found (input %s, output %s). Run: reuse devices\n", in_name ? in_name : "default", out_name); return 1; }
